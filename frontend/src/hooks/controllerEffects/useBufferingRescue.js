@@ -1,5 +1,7 @@
 import { useEffect } from 'react';
 
+const STARTUP_RESCUE_DELAY_MS = 30000;
+
 export function useBufferingRescue(props) {
   const {
     bufferingRescueRef, currentTimeRef, currentTrack, flashLastAdded, isAudioBuffering, isPlaying, isStandalone, localAudioRef, setIsAudioBuffering, setIsPlaying, setOauthPrompt, streamPort, videoModeRef, youtubeAuthRequiredRef
@@ -11,7 +13,7 @@ export function useBufferingRescue(props) {
   const trackKey = currentTrack.id || currentTrack.youtubeId || `${currentTrack.title || ''}|${currentTrack.author || ''}`;
   const timer = setTimeout(() => {
     const audio = localAudioRef.current;
-    if (!audio || !isAudioBuffering) return;
+    if (!audio || audio.currentTime > 0 || audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) return;
     const now = Date.now();
     const sameTrack = bufferingRescueRef.current.trackKey === trackKey;
     const attempts = sameTrack ? bufferingRescueRef.current.attempts || 0 : 0;
@@ -70,7 +72,7 @@ export function useBufferingRescue(props) {
         flashLastAdded('Playback failed. Check cookies or try another result.', 3600, 'error');
       }
     });
-  }, 8500);
+  }, STARTUP_RESCUE_DELAY_MS);
   return () => clearTimeout(timer);
 }, [isStandalone, isPlaying, isAudioBuffering, currentTrack?.id, currentTrack?.youtubeId, currentTrack?.title, currentTrack?.author, currentTrack?.actualUrl, currentTrack?.url, streamPort, flashLastAdded]);
 }

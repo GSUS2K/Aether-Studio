@@ -38,7 +38,8 @@ const { createServer } = require('http');
 const { Server } = require('socket.io');
 const localtunnel = require('localtunnel');
 const { v4: uuidv4 } = require('uuid');
-const { spawn, spawnSync } = require('child_process');
+const { execFile, spawnSync } = require('child_process');
+const { spawnYtDlp } = require('./yt-dlp');
 const { OfflineEngine, search, getMetadata, getRecommendations, getLyrics, engineEvents } = require('./offline-engine');
 const getDebugLogPath = () => {
     try {
@@ -980,91 +981,28 @@ const resolveFfmpegPath = () => {
     return found || (process.platform === 'win32' ? null : 'ffmpeg');
 };
 
-function isSpawnableCommand(commandPath) {
-    try {
-        const result = spawnSync(commandPath, ['--version'], {
-            stdio: 'ignore',
-            timeout: process.platform === 'win32' ? 7000 : 3500,
-            shell: false,
-        });
-        return !result.error && result.status === 0;
-    } catch {
-        return false;
-    }
-}
+const canRunYtDlp = (command) => new Promise((resolve) => {
+    execFile(command, ['--version'], { timeout: 7000, windowsHide: true }, (error) => resolve(!error));
+});
 
-const resolveYtDlpPath = () => {
-    const envPath = process.env.YOUTUBE_DL_PATH;
-    if (envPath && fs.existsSync(envPath)) return envPath;
-
-    const candidates = [];
-
-    if (process.platform === 'win32') {
-        candidates.push(unpackNativeEngine('yt-dlp.exe'));
-        candidates.push(getBundledPath('desktop/bin/yt-dlp.exe'));
-        candidates.push(getBinaryPath('@distube/yt-dlp/bin/yt-dlp.exe'));
-    } else if (process.platform === 'darwin') {
-        candidates.push(unpackNativeEngine('yt-dlp_macos'));
-        candidates.push(getBundledPath('desktop/bin/yt-dlp_macos'));
-        candidates.push(getBundledPath('desktop/bin/yt-dlp'));
-        candidates.push(getBinaryPath('@distube/yt-dlp/bin/yt-dlp'));
-    } else {
-        candidates.push(unpackNativeEngine('yt-dlp'));
-        candidates.push(getBundledPath('desktop/bin/yt-dlp'));
-        candidates.push(getBinaryPath('@distube/yt-dlp/bin/yt-dlp'));
-    }
-
-    const spawnable = candidates.find((candidate) => candidate && fs.existsSync(candidate) && isSpawnableCommand(candidate));
-    if (spawnable) return spawnable;
-
-    const found = candidates.find((candidate) => candidate && fs.existsSync(candidate));
-    return found || null;
-};
-
-let ytdlpPath = resolveYtDlpPath();
+const ytDlpBinaryName = process.platform === 'win32' ? 'yt-dlp.exe'
+    : process.platform === 'darwin' ? 'yt-dlp_macos' : 'yt-dlp';
+let ytdlpPath = null;
 let ensureYtDlpInFlight = null;
 
-const resolveSystemYtDlp = () => {
-    const explicit = process.env.YOUTUBE_DL_PATH;
-    const candidates = [explicit];
-
+const getSystemYtDlpCandidates = () => {
     if (process.platform === 'win32') {
         const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
         const chocolateyRoot = process.env.ChocolateyInstall || path.join(process.env.ProgramData || 'C:\\ProgramData', 'chocolatey');
         const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
-        candidates.push(
+        return [
             path.join(localAppData, 'Microsoft', 'WindowsApps', 'yt-dlp.exe'),
             path.join(chocolateyRoot, 'bin', 'yt-dlp.exe'),
             path.join(programFiles, 'yt-dlp', 'yt-dlp.exe'),
-            'yt-dlp.exe',
             'yt-dlp',
-        );
-    } else {
-        candidates.push(
-            '/opt/homebrew/bin/yt-dlp',
-            '/usr/local/bin/yt-dlp',
-            '/usr/bin/yt-dlp',
-            'yt-dlp',
-        );
+        ];
     }
-
-    for (const candidate of candidates) {
-        if (!candidate) continue;
-        if (candidate === 'yt-dlp') {
-            if (isSpawnableCommand(candidate)) return candidate;
-            continue;
-        }
-        if (candidate === 'yt-dlp.exe') {
-            if (isSpawnableCommand(candidate)) return candidate;
-            continue;
-        }
-        try {
-            if (fs.existsSync(candidate) && isSpawnableCommand(candidate)) {
-                return candidate;
-            }
-        } catch {}
-    }
-    return null;
+    return ['/opt/homebrew/bin/yt-dlp', '/usr/local/bin/yt-dlp', '/usr/bin/yt-dlp', 'yt-dlp'];
 };
 
 const downloadFileWithRedirects = (url, destination, redirects = 0) => {
@@ -1105,53 +1043,42 @@ const downloadFileWithRedirects = (url, destination, redirects = 0) => {
 };
 
 const ensureYtDlpPath = async () => {
+    if (ytdlpPath && (!path.isAbsolute(ytdlpPath) || fs.existsSync(ytdlpPath))) return true;
     if (ensureYtDlpInFlight) return ensureYtDlpInFlight;
+    ytdlpPath = null;
     ensureYtDlpInFlight = (async () => {
-        const systemYtDlp = resolveSystemYtDlp();
-        if (systemYtDlp) {
-            ytdlpPath = systemYtDlp;
-            logDebug('yt-dlp resolved from system', { ytdlpPath });
-            return true;
-        }
-
-        if (ytdlpPath && fs.existsSync(ytdlpPath) && isSpawnableCommand(ytdlpPath)) {
-            return true;
-        }
-
+        const binaryName = ytDlpBinaryName;
+        const target = getUserDataBinaryPath(binaryName);
+        const packageBinary = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+        const candidates = [
+            process.env.YOUTUBE_DL_PATH,
+            getBundledPath(`desktop/bin/${binaryName}`),
+            getBundledPath(`desktop/bin/${packageBinary}`),
+            target,
+            getBinaryPath(`@distube/yt-dlp/bin/${packageBinary}`),
+            ...getSystemYtDlpCandidates(),
+        ];
         try {
-            const binDir = path.join(app.getPath('userData'), 'bin');
-            fs.mkdirSync(binDir, { recursive: true });
-
-            const binaryName = process.platform === 'win32'
-                ? 'yt-dlp.exe'
-                : process.platform === 'darwin'
-                    ? 'yt-dlp_macos'
-                    : 'yt-dlp';
-            const target = path.join(binDir, binaryName);
-
-            if (fs.existsSync(target)) {
-                ensureExecutablePermissions(target);
-                if (isSpawnableCommand(target)) {
-                    ytdlpPath = target;
-                    logDebug('yt-dlp resolved from userData bin', { target });
+            for (const candidate of new Set(candidates)) {
+                if (!candidate || (candidate !== 'yt-dlp' && !fs.existsSync(candidate))) continue;
+                if (candidate === target) ensureExecutablePermissions(target);
+                if (await canRunYtDlp(candidate)) {
+                    ytdlpPath = candidate;
+                    logDebug('yt-dlp resolved', { ytdlpPath });
                     return true;
                 }
             }
 
             const refreshedBundled = unpackNativeEngine(binaryName, { force: true });
-            if (refreshedBundled && isSpawnableCommand(refreshedBundled)) {
+            if (refreshedBundled && await canRunYtDlp(refreshedBundled)) {
                 ytdlpPath = refreshedBundled;
                 logDebug('yt-dlp refreshed from bundled runtime', { ytdlpPath });
                 return true;
             }
 
-            const downloadUrl = process.platform === 'win32'
-                ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
-                : process.platform === 'darwin'
-                    ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos'
-                    : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
-
+            const downloadUrl = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${binaryName}`;
             logDebug('yt-dlp bootstrap download starting', { downloadUrl });
+            fs.mkdirSync(path.dirname(target), { recursive: true });
             const tempTarget = `${target}.${process.pid}.${Date.now()}.tmp`;
             await downloadFileWithRedirects(downloadUrl, tempTarget);
             ensureExecutablePermissions(tempTarget);
@@ -1165,7 +1092,7 @@ const ensureYtDlpPath = async () => {
             const selectedTarget = promoteRuntimeBinary(tempTarget, target, binaryOptions);
             try { fs.rmSync(tempTarget, { force: true }); } catch {}
 
-            if (selectedTarget && isSpawnableCommand(selectedTarget)) {
+            if (selectedTarget && await canRunYtDlp(selectedTarget)) {
                 ytdlpPath = selectedTarget;
                 console.log(`[Aether] yt-dlp bootstrapped at ${selectedTarget}`);
                 logDebug('yt-dlp bootstrapped', { target: selectedTarget });
@@ -1197,7 +1124,7 @@ const ensureYtDlpPathWithTimeout = async (timeoutMs = 8000) => {
     return !!ready;
 };
 const ffmpegPath = resolveFfmpegPath();
-console.log(`[Aether] ytdlpPath: ${ytdlpPath}, ffmpegPath: ${ffmpegPath}`);
+console.log(`[Aether] ffmpegPath: ${ffmpegPath}`);
 
 const offlineEngine = new OfflineEngine(app.getPath('userData'));
 const downloadBackoffByTrack = new Map();
@@ -2109,6 +2036,10 @@ streamApp.get('/stream', async (req, res) => {
     const seekTime = parseFloat(req.query.t || '0');
     const tag = clientTag(req);
 
+    if (typeof videoUrl !== 'string' || !videoUrl.trim()) {
+        return res.status(400).send('Missing audio source URL');
+    }
+
     // Extract track ID only from YouTube share links (youtube.com?v=XXXXX)
     const trackIdMatch = videoUrl.match(/(?:youtube\.com|youtu\.be).*[?&]v=([A-Za-z0-9_-]{11})/);
     const trackId = trackIdMatch ? trackIdMatch[1] : null;
@@ -2169,6 +2100,7 @@ streamApp.get('/stream', async (req, res) => {
     }
 
     const readyForStream = await ensureYtDlpPathWithTimeout(7000);
+    if (res.destroyed) return;
     if (!readyForStream || !ytdlpPath) {
         if (!res.headersSent) {
             res.status(503).send('Streaming backend unavailable (yt-dlp missing)');
@@ -2181,9 +2113,8 @@ streamApp.get('/stream', async (req, res) => {
     const cookiesPath = getResolvedCookiesPath();
 
     const args = [
-        videoUrl,
         '--output', '-',
-        '--format', 'bestaudio[ext=m4a]/bestaudio/best',
+        '--format', 'bestaudio[ext=webm][acodec=opus]/bestaudio[ext=m4a]/bestaudio/best',
         '--no-check-certificates',
         '--no-warnings',
         '--quiet'
@@ -2204,10 +2135,6 @@ streamApp.get('/stream', async (req, res) => {
         }
     };
     
-    // IMPORTANT: avoid server-side section slicing for live stdout streaming.
-    // It can create unstable decode/buffer loops on app resume. Seeking is
-    // handled client-side only when the media element reports seekable ranges.
-
     if (ffmpegPath) {
         args.push('--ffmpeg-location', ffmpegPath);
     }
@@ -2216,31 +2143,35 @@ streamApp.get('/stream', async (req, res) => {
         args.push('--cookies', cookiesPath);
     }
 
-    const proc = spawn(ytdlpPath, args);
+    const proc = spawnYtDlp(ytdlpPath, [...args, '--', videoUrl]);
     activeStreamProcesses.add(proc);
     let stderrText = '';
     let responseFinished = false;
 
     const sendStreamFailure = (status, message) => {
-        if (responseFinished || res.headersSent) return;
+        if (responseFinished || res.headersSent || res.destroyed) return;
         responseFinished = true;
         res.status(status).type('text/plain').send(message);
     };
 
-    proc.stdout.on('data', (chunk) => {
-        if (!firstChunkTime) {
-            firstChunkTime = Date.now();
-            console.log(`${tag} first chunk in ${firstChunkTime - startTime}ms for ${trackId}`);
-        }
-        if (!res.headersSent) {
-            res.setHeader('Content-Type', 'audio/mp4');
-            res.setHeader('Accept-Ranges', 'bytes');
-            res.setHeader('Cache-Control', 'no-cache');
-        }
-        if (!res.writableEnded) {
-            res.write(chunk);
-        }
-    });
+    function startAudioResponse() {
+        const header = proc.stdout.read(8);
+        if (!header) return;
+        proc.stdout.off('readable', startAudioResponse);
+        if (res.destroyed) return;
+
+        firstChunkTime = Date.now();
+        console.log(`${tag} first chunk in ${firstChunkTime - startTime}ms for ${trackId}`);
+        const contentType = header.subarray(4).toString() === 'ftyp' ? 'audio/mp4'
+            : header.subarray(0, 4).toString('hex') === '1a45dfa3' ? 'audio/webm'
+            : header.subarray(0, 4).toString() === 'OggS' ? 'audio/ogg'
+            : 'application/octet-stream';
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.write(header);
+        proc.stdout.pipe(res, { end: false });
+    }
+    proc.stdout.on('readable', startAudioResponse);
 
     proc.on('error', (err) => {
         activeStreamProcesses.delete(proc);
@@ -2269,7 +2200,7 @@ streamApp.get('/stream', async (req, res) => {
         const streamTotal = Date.now() - startTime;
         console.log(`${tag} stream closed ${trackId || 'direct'} code=${code} total=${streamTotal}ms`);
         if (!firstChunkTime && !responseFinished && !res.headersSent) {
-            const authBlocked = /(sign in|cookies|login|bot|captcha|forbidden|403|private|unavailable|confirm)/i.test(stderrText);
+            const authBlocked = /(sign in|cookies|log in|captcha|confirm you.re not a bot)/i.test(stderrText);
             const message = authBlocked
                 ? 'YouTube needs cookies for this track. Upload a fresh cookies.txt and try again.'
                 : 'No playable audio stream was returned for this track.';
@@ -2280,9 +2211,8 @@ streamApp.get('/stream', async (req, res) => {
         }
     });
 
-    req.on('close', () => {
-        activeStreamProcesses.delete(proc);
-        if (!proc.killed) proc.kill('SIGKILL');
+    res.on('close', () => {
+        if (!res.writableFinished && !proc.killed) proc.kill('SIGKILL');
     });
 });
 
@@ -2331,7 +2261,7 @@ streamApp.get('/videostream', async (req, res) => {
     }
 
     console.log(`[Aether/Video] Extracting CDN URL for ${trackId}...`);
-    const proc = spawn(ytdlpPath, args);
+    const proc = spawnYtDlp(ytdlpPath, args);
     let output = '';
     let errOutput = '';
 
@@ -2435,6 +2365,7 @@ streamApp.get('/api/search', async (req, res) => {
     const tag = clientTag(req);
     try {
         console.log(`${tag} search "${String(req.query.q || '').slice(0, 50)}"`);
+        await ensureYtDlpPathWithTimeout(12000);
         const results = await search(req.query.q, ytdlpPath);
         const count = results?.length || 0;
         console.log(`${tag} search returned ${count} result(s)`);
@@ -2595,8 +2526,7 @@ streamApp.get('/api/search', async (req, res) => {
         if (!ready) {
             console.log('[Aether/API] /api/search proceeding without confirmed yt-dlp readiness');
         }
-        const searchPath = ytdlpPath || resolveYtDlpPath() || resolveSystemYtDlp();
-        const results = await search(req.query.q, searchPath);
+        const results = await search(req.query.q, ytdlpPath);
         res.json(results);
     } catch (e) { res.json([]); }
 });
@@ -3027,8 +2957,8 @@ app.whenReady().then(async () => {
         }
     );
 
-    await initRPC();
     createWindow();
+    initRPC().catch((error) => console.warn('[Aether] Discord startup failed:', error.message));
     initAutoUpdater();
     ensureYtDlpPath().catch(() => {});
 
@@ -3740,7 +3670,7 @@ app.whenReady().then(async () => {
             ];
 
             await new Promise((resolve, reject) => {
-                const proc = spawn(ytdlpPath, args);
+                const proc = spawnYtDlp(ytdlpPath, args);
                 let stderr = '';
 
                 proc.stderr.on('data', (data) => {
@@ -4358,7 +4288,7 @@ app.whenReady().then(async () => {
             if (!ready) {
                 logDebug('search proceeding without confirmed yt-dlp readiness', { query: String(query || '').slice(0, 60) });
             }
-            const searchPath = ytdlpPath || resolveYtDlpPath() || resolveSystemYtDlp();
+            const searchPath = ytdlpPath;
             const results = await search(query, searchPath);
             const count = Array.isArray(results) ? results.length : 0;
             logDebug('search completed', { query: String(query || '').slice(0, 60), count, ms: Date.now() - started, searchPath: searchPath || 'unresolved' });

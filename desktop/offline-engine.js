@@ -1,4 +1,4 @@
-const { spawn } = require('child_process');
+const { spawnYtDlp } = require('./yt-dlp');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -48,7 +48,7 @@ const runYtDlpSearch = (query, ytdlpPath, extraArgs = []) => new Promise((resolv
         args.push('--cookies', cookiesPath);
     }
 
-    const proc = spawn(ytdlpPath || 'yt-dlp', args);
+    const proc = spawnYtDlp(ytdlpPath || 'yt-dlp', args);
     let output = '';
     let errorOutput = '';
     let settled = false;
@@ -175,7 +175,7 @@ class OfflineEngine {
 
             // Ensure no partial file rename concurrency issues
             args.push('--no-part', '--no-continue', '--no-check-certificates', '--no-warnings');
-            const proc = spawn(ytdlpPath, args);
+            const proc = spawnYtDlp(ytdlpPath, args);
             this.activeDownloadProcesses.set(trackId, proc);
 
             proc.stdout.on('data', (d) => handleOAuthIntercept(d.toString()));
@@ -449,7 +449,7 @@ const getMetadata = async (url, ytdlpPath) => {
         }
         args.push(url);
 
-        const proc = spawn(ytdlpPath || 'yt-dlp', args);
+        const proc = spawnYtDlp(ytdlpPath || 'yt-dlp', args);
         let output = '';
         let errorOutput = '';
         proc.stdout.on('data', (data) => { 
@@ -503,7 +503,7 @@ const getRecommendations = async (details, ytdlpPath) => {
                 args.push('--cookies', cookiesPath);
             }
 
-            const proc = spawn(ytdlpPath || 'yt-dlp', args);
+            const proc = spawnYtDlp(ytdlpPath || 'yt-dlp', args);
             let stdout = '';
             proc.stdout.on('data', (d) => { 
                 const str = d.toString();

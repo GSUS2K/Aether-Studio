@@ -1,5 +1,6 @@
 import net from 'node:net'
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -7,6 +8,7 @@ const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const rootDir = path.resolve(__dirname, '..')
 const frontendDir = path.join(rootDir, 'frontend')
+const require = createRequire(import.meta.url)
 const host = '127.0.0.1'
 const portStart = Number.parseInt(process.env.AETHER_DEV_PORT || '5173', 10)
 
@@ -30,6 +32,10 @@ const waitForServer = (port) => new Promise((resolve, reject) => {
   const deadline = Date.now() + 30000
 
   const attempt = () => {
+    if (shuttingDown || frontendProcess.exitCode !== null || frontendProcess.signalCode !== null) {
+      resolve()
+      return
+    }
     const socket = net.createConnection({ host, port })
     socket.once('connect', () => {
       socket.end()
@@ -81,13 +87,42 @@ const cleanup = () => {
 process.on('SIGINT', cleanup)
 process.on('SIGTERM', cleanup)
 
+const startElectron = (devServerUrl) => {
+  electronProcess = spawnProcess(require('electron'), ['.'], {
+    cwd: rootDir,
+    env: { ...process.env, AETHER_DEV_SERVER_URL: devServerUrl },
+  })
+
+  return new Promise((resolve) => {
+    electronProcess.on('error', resolve)
+    electronProcess.on('exit', (code, signal) => {
+      if (code !== 0 && code !== null) {
+        console.error(`[dev-all] Electron exited with code ${code}`)
+        process.exitCode = code
+      } else if (signal) {
+        console.error(`[dev-all] Electron exited with signal ${signal}`)
+      }
+      cleanup()
+      resolve()
+    })
+  })
+}
+
 const main = async () => {
+  if (process.argv.includes('--electron-only')) {
+    const devServerUrl = process.env.AETHER_DEV_SERVER_URL || 'http://localhost:5173'
+    await require('wait-on')({ resources: [devServerUrl] })
+    await startElectron(devServerUrl)
+    return
+  }
+
   const port = await findFreePort(portStart)
   const devServerUrl = `http://${host}:${port}`
 
   console.log(`[dev-all] Using ${devServerUrl}`)
 
-  frontendProcess = spawnProcess('npm', ['run', 'dev', '--', '--host', host, '--port', String(port), '--strictPort'], {
+  const viteDir = path.dirname(require.resolve('vite/package.json', { paths: [frontendDir] }))
+  frontendProcess = spawnProcess(process.execPath, [path.join(viteDir, 'bin', 'vite.js'), '--host', host, '--port', String(port), '--strictPort'], {
     cwd: frontendDir,
     env: {
       ...process.env,
@@ -97,6 +132,7 @@ const main = async () => {
   })
 
   const frontendExit = new Promise((resolve, reject) => {
+    frontendProcess.once('error', reject)
     frontendProcess.on('exit', (code, signal) => {
       if (code === 0) {
         resolve()
@@ -106,31 +142,11 @@ const main = async () => {
     })
   })
 
-  await waitForServer(port)
-
-  electronProcess = spawnProcess('npm', ['run', 'dev:electron'], {
-    cwd: rootDir,
-    env: {
-      ...process.env,
-      AETHER_DEV_SERVER_URL: devServerUrl,
-      AETHER_DEV_PORT: String(port),
-    },
-  })
-
-  electronProcess.on('exit', (code, signal) => {
-    if (code !== 0 && code !== null) {
-      console.error(`[dev-all] Electron exited with code ${code}`)
-    } else if (signal) {
-      console.error(`[dev-all] Electron exited with signal ${signal}`)
-    }
-    cleanup()
-  })
+  await Promise.race([waitForServer(port), frontendExit])
+  if (frontendProcess.exitCode !== null || shuttingDown) return
 
   try {
-    await Promise.race([
-      frontendExit,
-      new Promise((resolve) => electronProcess.on('exit', resolve)),
-    ])
+    await Promise.race([frontendExit, startElectron(devServerUrl)])
   } catch (error) {
     console.error('[dev-all]', error.message)
     cleanup()
